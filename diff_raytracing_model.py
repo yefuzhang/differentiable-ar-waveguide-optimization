@@ -10,9 +10,9 @@ class Rays(nn.Module):
     pos: torch.Tensor     # (N,3) float
     dir: torch.Tensor     # (N,3) float unit
     E: torch.Tensor       # (N,2) complex
-    ray_id: torch.Tensor  # (N,) long (FOV sampling number)
-    lmd_id: torch.Tensor  # (N,) long
-    state: torch.Tensor   # (N,) long (0 or 1)
+    ray_id: torch.Tensor  # (N,) long, FOV sample index
+    lmd_id: torch.Tensor  # (N,) long, wavelength index
+    state: torch.Tensor   # (N,) long, propagation state
     eff: torch.Tensor     # (N,) long
 
     def to(self, device):
@@ -202,7 +202,7 @@ class LUTModel_slant(nn.Module):
         valid_idx: torch.Tensor,
         dtype: torch.dtype = torch.complex64
     ):
-        # infer device from inputs (safer than passing a string)
+        # Infer device from inputs
         device = lam0.device
         lam0 = lam0.to(device=device)
         theta_list = theta_list.to(device=device)
@@ -218,7 +218,7 @@ class LUTModel_slant(nn.Module):
         if t_idx.numel() > 0:
             rt_mask[1, t_idx] = 1.0
 
-        J_per_lam = []  # will hold (Nangle, 2, M, 2, 2) for each k
+        J_per_lam = []  # per wavelength: (Nangle, 2, M, 2, 2)
 
         E1 = torch.tensor(1+0j, device=device, dtype=dtype)
         E0 = torch.tensor(0+0j, device=device, dtype=dtype)
@@ -281,7 +281,7 @@ class LUTModel_slant(nn.Module):
                 dim=-2
             )
 
-            # (Nangle, 2, M, 2, 2)   where dim=1 is [R, T]
+            # (Nangle, 2, M, 2, 2), dim 1 = [R, T]
             J_k = torch.stack((J_ref, J_trn), dim=1)
             J_k = J_k * rt_mask.view(1, 2, 5, 1, 1).to(dtype)
             J_per_lam.append(J_k)
@@ -296,7 +296,7 @@ class LUTModel_slant(nn.Module):
             slant_oc, thick_oc, ff_oc):
         device = slant_ic.device
 
-        # Generating in-coupling LUT for IC region
+        # In-coupling LUT (IC region)
         reg = self.partition.regions[0]
         phi_vec_xy=reg.phi_vec_xy
         valid_idx = torch.tensor([6, 8], device=device) 
@@ -306,7 +306,7 @@ class LUTModel_slant(nn.Module):
             self.rcwa_model, valid_idx
         )
 
-        # Generating LUTs for the following grating interactions (within waveguide)
+        # LUTs for subsequent in-waveguide grating interactions
         J_tables = []
         valid_idx = torch.tensor([2, 4], device=device) 
         J00 = self.assemble_jones_over_lam_torch(
@@ -394,7 +394,7 @@ class Simulator_nLUT_record(nn.Module):
 
     @staticmethod
     def apply_TIR_phase_to_tm(E: torch.Tensor, dir_vec: torch.Tensor, n_wg: float) -> torch.Tensor:
-        # cos(theta) for incidence on z-plane
+        # cos(theta) w.r.t. z-plane normal
         cos_th = dir_vec[:, 2].abs()
         sin2_th = (1.0 - cos_th**2)
         sin_th = torch.sqrt(sin2_th)
@@ -403,7 +403,7 @@ class Simulator_nLUT_record(nn.Module):
         sqrt_arg = (n_wg**2) * (sin_th**2) - 1.0
         sqrt_term = torch.sqrt(sqrt_arg)
 
-        # phi1, phi2
+        # TE/TM TIR phase shifts
         phi1 = 2.0 * torch.atan(sqrt_term / (n_wg * cos_th))
         phi2 = 2.0 * torch.atan((n_wg * sqrt_term) / cos_th)
 
@@ -419,7 +419,7 @@ class Simulator_nLUT_record(nn.Module):
     @staticmethod
     def intersect_eyebox_plane(pos, dir, z_eye, x0, x1, y0, y1, eps=1e-12):
         dz = dir[:, 2]
-        # need rays going upward to reach plane
+        # Only upward rays can reach the plane
         valid_dir = dz > eps
 
         t = (z_eye - pos[:, 2]) / dz.clamp_min(eps)
@@ -437,7 +437,7 @@ class Simulator_nLUT_record(nn.Module):
     def splat_to_eyebox(self, eyebox, hit_xy, hit_eff, hit_lmd, hit_fov):
         dtype = hit_xy.dtype
 
-        # Map physical coordinates to continuous pixel coordinates
+        # Physical coords -> continuous pixel coords
         px = (hit_xy[:, 0] - self.eb_x0) / (self.eb_x1 - self.eb_x0) * (self.W - 1)
         py = (hit_xy[:, 1] - self.eb_y0) / (self.eb_y1 - self.eb_y0) * (self.H - 1)
 
@@ -457,7 +457,7 @@ class Simulator_nLUT_record(nn.Module):
         w01 = (1.0 - dx) * dy
         w11 = dx * dy
 
-        # Accumulate to 4 neighboring pixels
+        # Accumulate into the 4 neighbors
         eyebox.index_put_((hit_lmd, hit_fov, y0, x0), hit_eff * w00, accumulate=True)
         eyebox.index_put_((hit_lmd, hit_fov, y0, x1), hit_eff * w10, accumulate=True)
         eyebox.index_put_((hit_lmd, hit_fov, y1, x0), hit_eff * w01, accumulate=True)
@@ -564,7 +564,7 @@ class Simulator_nLUT_record(nn.Module):
                         reg = self.partition.regions[int(r_i)]
                         J_LUT = J_tables[int(r_i)]               # (state,lmd_id,ray_id,RT,M,2,2)
 
-                        # fetch all orders Jones for each ray in this region
+                        # Jones matrices for all orders, per ray
                         # (Nr,M,2,2)
                         J_all = J_LUT[rays.state[gii], rays.lmd_id[gii], rays.ray_id[gii]]
 
@@ -576,7 +576,7 @@ class Simulator_nLUT_record(nn.Module):
                             dir_in=rays.dir[gii],         # (N,3)
                             K_xy=reg.K_vec_xy,            # (2,)
                             lam=self.lam_vec[rays.lmd_id[gii]],  # (N,)
-                            n_in=self.n_wg,               # case A: incident in waveguide
+                            n_in=self.n_wg,               # incident from waveguide
                             n_out_T=1.0,                  # transmit to air
                         )
 
@@ -599,12 +599,12 @@ class Simulator_nLUT_record(nn.Module):
                         rays.eff[gii] = rays.eff[gii] * (eta[local_idx, sel] / p[local_idx, sel].detach())
                         rays.dir[gii] = dir_all[local_idx, sel]
 
-                        # update state with selected order index (or order value)
+                        # update state from selected order
                         m_sel = sel % 5
                         change = (m_sel >= 3).long() - (m_sel <= 1).long()
                         rays.state[gii] = ((rays.state[gii] + change) % 4).long()
 
-                        # accumulate to eyebox if out-coupler
+                        # out-coupled rays: accumulate into eyebox
                         out_mask = (event_idx == 1)
                         if out_mask.any():
                             out_idx = gii[out_mask]          # indices in rays
@@ -614,7 +614,7 @@ class Simulator_nLUT_record(nn.Module):
                             out_fov = rays.ray_id[out_idx]   # (No,)
                             out_eff = rays.eff[out_idx]      # (No,)
 
-                            # Intersect with eyebox plane+rectangle
+                            # Intersect with eyebox rectangle
                             hit_mask, hit_xy = self.intersect_eyebox_plane(
                                 out_pos, out_dir,
                                 z_eye=self.eye_relief,
@@ -664,20 +664,10 @@ class Simulator_nLUT_record(nn.Module):
         device = rays.pos.device
         Nrays = rays.pos.shape[0]
 
-        # ------------------------------------------------------------
-        # sel_record:
-        #   shape = (num_bounces + 1, Nrays)
-        #
-        # row 0:
-        #   IC selection
-        #
-        # row bounce_id + 1:
-        #   selected sel when that ray encounters a grating during
-        #   this bounce
-        #
-        # -1 means this ray does not interact with a grating at that
-        # bounce.
-        # ------------------------------------------------------------
+        # sel_record: (num_bounces + 1, Nrays)
+        #   row 0: IC selection
+        #   row b+1: selection at a grating during bounce b
+        #   -1: no grating interaction at that bounce
         PATH_SENTINEL = -1
 
         sel_record = torch.full(
@@ -687,8 +677,7 @@ class Simulator_nLUT_record(nn.Module):
             device=device,
         )
 
-        # Store only global ray indices that finally out-couple and
-        # physically intersect the eyebox.
+        # Global indices of rays that out-couple and hit the eyebox
         eyebox_ray_idx_list = []
 
         # ============================================================
@@ -726,7 +715,7 @@ class Simulator_nLUT_record(nn.Module):
 
         rays.dir = dir_all[batch_idx, sel]
 
-        # Keep your original IC state update rule.
+        # IC state update
         flip = (sel != 6)
         rays.state = rays.state ^ flip.long()
 
@@ -835,8 +824,7 @@ class Simulator_nLUT_record(nn.Module):
                 # ----------------------------------------------------
                 sel = torch.multinomial(p, 1).squeeze(-1)
 
-                # Each ray can encounter only one top grating per bounce,
-                # so this is safe without collision.
+                # One grating per ray per bounce: no write collisions
                 sel_record[bounce_id + 1, gii] = sel.to(torch.int8)
 
                 local_idx = torch.arange(
@@ -896,19 +884,19 @@ class Simulator_nLUT_record(nn.Module):
                     y1=self.eb_y1,
                 )
 
-                # Record only rays that physically enter the eyebox.
+                # Record only rays that hit the eyebox
                 if hit_mask.any():
                     hit_ray_idx = out_idx[hit_mask]
                     eyebox_ray_idx_list.append(hit_ray_idx.detach())
 
-                # All out-coupled rays leave the waveguide permanently.
+                # Out-coupled rays leave the waveguide
                 rays.eff[out_idx] = 0.0
 
         # ============================================================
-        # 3. Extract paths of rays entering eyebox
+        # 3. Extract paths of eyebox-hitting rays
         # ============================================================
 
-        # Global ray IDs of successful rays.
+        # Global IDs of hit rays
         eyebox_ray_idx = torch.cat(
             eyebox_ray_idx_list,
             dim=0,
@@ -919,31 +907,26 @@ class Simulator_nLUT_record(nn.Module):
             sorted=True,
         )
 
-        # Initial size:
-        #   (n_hit, num_bounces + 1)
-        #
-        # It stays on GPU.
+        # (n_hit, num_bounces + 1), stays on device
         hit_path_table = sel_record[:, eyebox_ray_idx].transpose(0, 1)
 
-        # Find the latest bounce at which at least one successful ray
-        # experienced a grating interaction.
+        # Last step where any hit ray interacted with a grating
         valid_step_mask = (hit_path_table >= 0).any(dim=0)
 
         last_valid_step = torch.where(
             valid_step_mask
         )[0].max()
 
-        # Keep the final valid interaction column.
+        # Trim columns after it
         hit_path_table = hit_path_table[:, :last_valid_step + 1]
 
-        # Actual count of grating interactions for each successful ray.
+        # Grating interactions per hit ray
         path_len = (hit_path_table >= 0).sum(dim=1)
 
-        # All outputs remain on GPU:
-        #
-        # eyebox_ray_idx: (n_hit,)
-        # hit_path_table: (n_hit, last_valid_step + 1)
-        # path_len:       (n_hit,)
+        # Outputs (on device):
+        #   eyebox_ray_idx: (n_hit,)
+        #   hit_path_table: (n_hit, last_valid_step + 1)
+        #   path_len:       (n_hit,)
         return eyebox_ray_idx, hit_path_table, path_len
     
     def forward2(self, rays: Rays,
@@ -964,7 +947,7 @@ class Simulator_nLUT_record(nn.Module):
             dtype=torch.float64
         )
 
-        # pointer for each ray: which column of sel to use next
+        # per-ray index of the next sel to replay
         sel_ptr = [0] * Nrays
 
         # In-coupling for all rays
@@ -1045,7 +1028,7 @@ class Simulator_nLUT_record(nn.Module):
                         reg = self.partition.regions[int(r_i)]
                         J_LUT = J_tables[int(r_i)]               # (state,lmd_id,ray_id,RT,M,2,2)
 
-                        # fetch all orders Jones for each ray in this region
+                        # Jones matrices for all orders, per ray
                         # (Nr,M,2,2)
                         J_all = J_LUT[rays.state[gii], rays.lmd_id[gii], rays.ray_id[gii]]
 
@@ -1057,7 +1040,7 @@ class Simulator_nLUT_record(nn.Module):
                             dir_in=rays.dir[gii],         # (N,3)
                             K_xy=reg.K_vec_xy,            # (2,)
                             lam=self.lam_vec[rays.lmd_id[gii]],  # (N,)
-                            n_in=self.n_wg,               # case A: incident in waveguide
+                            n_in=self.n_wg,               # incident from waveguide
                             n_out_T=1.0,                  # transmit to air
                         )
 
@@ -1077,12 +1060,12 @@ class Simulator_nLUT_record(nn.Module):
                         rays.eff[gii] = rays.eff[gii] * (eta[local_idx, sel_now] / p[local_idx, sel_now].detach())
                         rays.dir[gii] = dir_all[local_idx, sel_now]
 
-                        # update state with selected order index (or order value)
+                        # update state from selected order
                         m_sel = sel_now % 5
                         change = (m_sel >= 3).long() - (m_sel <= 1).long()
                         rays.state[gii] = ((rays.state[gii] + change) % 4).long()
 
-                        # accumulate to eyebox if out-coupler
+                        # out-coupled rays: accumulate into eyebox
                         out_mask = (event_idx == 1)
 
                         if out_mask.any():
@@ -1093,7 +1076,7 @@ class Simulator_nLUT_record(nn.Module):
                             out_fov = rays.ray_id[out_idx]    # (No,)
                             out_eff = rays.eff[out_idx]        # (No,)
 
-                            # Intersect with eyebox plane+rectangle
+                            # Intersect with eyebox rectangle
                             hit_mask, hit_xy = self.intersect_eyebox_plane(
                                 out_pos, out_dir,
                                 z_eye=self.eye_relief,
@@ -1129,21 +1112,10 @@ class Simulator_nLUT_record(nn.Module):
         num_wl = self.lam_vec.shape[0]
         Nrays = rays.pos.shape[0]
 
-        # ------------------------------------------------------------
-        # hit_path_table:
-        #   shape = (Nrays, n_record_steps)
-        #
-        # Each row corresponds directly to the same local row in rays.
-        #
-        # column 0:
-        #   IC selection
-        #
-        # column bounce_id + 1:
-        #   selected grating event during this bounce
-        #
-        # value -1:
-        #   this ray does not interact with a grating in this bounce
-        # ------------------------------------------------------------
+        # hit_path_table: (Nrays, n_record_steps), row i <-> rays[i]
+        #   col 0: IC selection
+        #   col b+1: grating event at bounce b
+        #   -1: no grating interaction at that bounce
         hit_path_table = hit_path_table.to(
             device=device,
             dtype=torch.int8,
@@ -1157,7 +1129,7 @@ class Simulator_nLUT_record(nn.Module):
 
         n_record_steps = hit_path_table.shape[1]
 
-        # hit_path_table contains one IC column plus one column per bounce.
+        # One IC column plus one column per bounce
         num_replay_bounces = min(
             num_bounces,
             n_record_steps - 1,
@@ -1193,10 +1165,10 @@ class Simulator_nLUT_record(nn.Module):
             n_out_T=self.n_wg,
         )
 
-        # Column 0 stores each ray's selected IC event.
+        # Recorded IC selection
         sel0 = hit_path_table[:, 0].long()
 
-        # All collected rays should have a valid IC selection.
+        # Every replayed ray must have a valid IC selection
         if torch.any(sel0 < 0):
             raise RuntimeError(
                 "Invalid IC selection found in hit_path_table[:, 0]."
@@ -1238,8 +1210,7 @@ class Simulator_nLUT_record(nn.Module):
                 & (rays.eff > 0.0)
             )
 
-            # Every replayed ray reaches the eyebox, so only stop when none
-            # is left (stopping at <= 10 would drop the last few hit rays).
+            # All replayed rays reach the eyebox: stop only when none remain
             if alive.sum() == 0:
                 break
 
@@ -1302,11 +1273,11 @@ class Simulator_nLUT_record(nn.Module):
             gi = ti[gr]
             ridx = region_idx[gr]
 
-            # Each ray can only hit one top-side region per bounce.
+            # One top region per ray per bounce
             for r_i in torch.unique(ridx):
 
                 mask = (ridx == r_i)
-                gii = gi[mask]  # local row indices in rays / path table
+                gii = gi[mask]  # row indices into rays / path table
 
                 reg = self.partition.regions[int(r_i)]
                 J_LUT = J_tables[int(r_i)]
@@ -1329,18 +1300,14 @@ class Simulator_nLUT_record(nn.Module):
                 )
 
                 # ----------------------------------------------------
-                # Directly index the deterministic selected path.
-                #
-                # gii is already the local row index of rays, so it
-                # directly matches the row index in hit_path_table.
+                # Look up recorded selection (gii indexes path rows)
                 # ----------------------------------------------------
                 sel_now = hit_path_table[
                     gii,
                     bounce_id + 1,
                 ].long()
 
-                # In a deterministic replay, every ray that actually
-                # reaches a grating must have a recorded selection.
+                # Every ray reaching a grating must have a record
                 if torch.any(sel_now < 0):
                     raise RuntimeError(
                         f"Missing sel record at bounce {bounce_id} "
@@ -1419,8 +1386,7 @@ class Simulator_nLUT_record(nn.Module):
                         hit_fov=out_fov[hit_mask],
                     )
 
-                # The selected event transmits/out-couples, so this ray
-                # must stop propagating inside the waveguide.
+                # Out-coupled rays stop propagating
                 rays.eff[out_idx] = 0.0
 
         return eyebox

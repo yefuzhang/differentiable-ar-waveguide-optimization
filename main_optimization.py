@@ -9,45 +9,45 @@ from dataclasses import dataclass
 import matplotlib.pyplot as plt
 from typing import List, Dict, Optional, Tuple
 from diff_RCWA_model import SRGPermittivity, DifferentiableRCWA1D_Efield, SlantedDifferentiableRCWA1D_Efield_CKP
-from waveguide_structure_gene import couplers_coor_full_color_customize_AUO_mesh
+from waveguide_structure_gene import couplers_coor_full_color_customize_mesh
 from diff_raytracing_model import Rays, RectWaveguide, GratingRegion, TopSurfacePartition, Simulator_nLUT_record, LUTModel_slant
 from helpers import normalize, sample_points_in_polygon, evaluate_eyebox_cv_torch_9lam, sigmoid_range, save_ckpt, load_ckpt, collect_eyebox_rays2, inv_sigmoid_range, make_mesh_basis_torch, mesh_raw_from_coef_torch, smooth_raw_cap_torch
 
 device="cuda"
 
-## Define system parameters
-# Horizontal & Vertical FoV (degree)
+## System parameters
+# Horizontal / vertical FoV (deg)
 FoV_x = 17.68
 FoV_y = 17.68
-num_FOV_x = 18 # sampling number of FoV_x
-num_FOV_y = 18 # sampling number of FoV_y
+num_FOV_x = 18 # FoV samples in x
+num_FOV_y = 18 # FoV samples in y
 
-# RGB central wavelengths (nm)
+# Wavelengths (nm): 3 each for B, G, R
 lmd = np.array([457.5, 465, 472.5, 522, 532, 542, 610, 620, 630])
 
 # Waveguide parameters
-n_g = 2.0 # refractive index of waveguide
-n_c = 2.6 # refractive index of grating
-t = 0.7 # thickness of the waveguide (mm)
+n_g = 2.0 # waveguide refractive index
+n_c = 2.6 # grating refractive index
+t = 0.7 # waveguide thickness (mm)
 
-# Eyebox size & position, eye relief
-x_eb = 12 # size of the eyebox (x: mm)
-y_eb = 8 # size of the eyebox (y: mm)
-x_eb0 = 0 # Eyebox position (coordinates) (x: mm)
-y_eb0 = 15 # Eyebox position (coordinates) (y: mm)
-er = -16 # eye relief (mm)
+# Eyebox (mm)
+x_eb = 12 # width
+y_eb = 8 # height
+x_eb0 = 0 # center x
+y_eb0 = 15 # center y
+er = -16 # eye relief
 
 # In-coupler position (mm)
 x_ic0 = -28
 y_ic0 = 15
 
-# Coupler grating period (nm) & direction (degree)
+# Grating period (nm) and orientation (deg)
 Lambda_ic = 377
 phi_ic = -38
 Lambda_oc = 377
 phi_oc = -142
 
-# number of folding- & out-couplers
+# Fold-/out-coupler segment counts (x, y)
 num_FC_x = 8
 num_FC_y = 6
 num_OC_x = 7
@@ -113,13 +113,13 @@ th_out_oc = th_out_oc.flatten(start_dim=1)
 phi_out_oc = torch.as_tensor(phi_out_oc, device=device)
 phi_out_oc = phi_out_oc.flatten(start_dim=1)
 
-# waveguide
+# Waveguide
 wg = RectWaveguide(x_min=-31.0, x_max=10.0, y_min=-8.0, y_max=23.0, t=t)
 
-# orders
+# Diffraction orders
 orders = torch.tensor([-2, -1, 0, 1, 2], device=device, dtype=torch.long)
 
-# regions generation
+# Grating regions
 ic_poly = torch.as_tensor(IC, device=device, dtype=torch.float64)
 fc_polys = []
 for i in range(len(FC_offset) - 1):
@@ -156,11 +156,11 @@ for kk, poly_np in enumerate(oc_polys):
     )
 partition = TopSurfacePartition(regions)
 
-# differentiable RCWA model
+# Differentiable RCWA model
 Nx = 2**10
 rcwa_model = SlantedDifferentiableRCWA1D_Efield_CKP(Nx=Nx).to(device)
 
-# LUT model
+# LUT models, one per color (B, G, R)
 slice_B = slice(0, 3)
 slice_G = slice(3, 6)
 slice_R = slice(6, 9)
@@ -180,7 +180,7 @@ LUT_model_B = build_lut_model(slice_B)
 LUT_model_G = build_lut_model(slice_G)
 LUT_model_R = build_lut_model(slice_R)
 
-# simulation model
+# Ray-tracing simulator
 sim = Simulator_nLUT_record(
     wg=wg, partition=partition, 
     th_in_ic=th_in_ic,
@@ -191,7 +191,7 @@ sim = Simulator_nLUT_record(
     eb_x0=x_eb0-x_eb/2, eb_x1=x_eb0+x_eb/2, eb_y0=y_eb0-y_eb/2, eb_y1=y_eb0+y_eb/2
     ).to(device)
 
-# rays generation
+# Ray generation (two polarization halves)
 num_perFOV = 1500
 num_FOV = num_FOV_x * num_FOV_y
 num_lmd = lmd.shape[0]
@@ -231,22 +231,22 @@ lmd_id = torch.arange(num_lmd, device=device).repeat(N_base)
 state = torch.zeros((N_total,), device=device, dtype=torch.long)
 eff   = torch.full((N_total,), 1.0, device=device, dtype=torch.float64)
 
-# angle range: 0 ~ 45 degree
+# Slant angle range (rad): 0-45 deg
 a_min = 0.0 * math.pi/180.0
 a_max = 45.0 * math.pi/180.0
 
 a_min_fc = 0.0 * math.pi/180.0
 a_max_fc = 45.0 * math.pi/180.0
 
-# thickness range: (m)
+# Thickness range (m)
 t_min = 10e-9
 t_max = 800e-9
 
-# fill factor range:
+# Fill factor range
 ff_min = 0.1
 ff_max = 0.9
 
-# start point of the optimization:
+# Initial values: range midpoints
 slant_ic = torch.tensor((a_min + a_max) / 2, device=device)
 thick_ic = torch.tensor((t_min + t_max) / 2, device=device)
 ff_ic    = torch.tensor((ff_min + ff_max) / 2, device=device)
@@ -259,7 +259,7 @@ slant_oc = torch.full((1,), (a_min + a_max) / 2, device=device)
 thick_oc = torch.full((num_OC,), (t_min + t_max) / 2, device=device)
 ff_oc    = torch.full((num_OC,), (ff_min + ff_max) / 2, device=device)
 
-# map initial physical values to raw parameters, then enable gradient
+# Map initial values to unconstrained raw params (inverse sigmoid) and enable grads
 slant_ic_raw = inv_sigmoid_range(slant_ic, a_min, a_max).detach().clone().requires_grad_(True)
 thick_ic_raw = inv_sigmoid_range(thick_ic, t_min, t_max).detach().clone().requires_grad_(True)
 ff_ic_raw    = inv_sigmoid_range(ff_ic,    ff_min, ff_max).detach().clone().requires_grad_(True)
@@ -281,7 +281,7 @@ scheduler = torch.optim.lr_scheduler.StepLR(
     step_size=70, gamma=0.5
 )
 
-plt.ion()  # 开启交互模式
+plt.ion()  # interactive mode for live loss plot
 
 fig, ax = plt.subplots()
 line_loss, = ax.plot([], [], label='Loss')

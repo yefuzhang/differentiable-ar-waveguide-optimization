@@ -4,9 +4,7 @@ from shapely.geometry import Polygon, MultiPolygon, LineString, GeometryCollecti
 from shapely.validation import make_valid
 from shapely.ops import unary_union
 
-
 deg = np.pi / 180
-
 
 def split_polygon_by_bbox_grid_merge_small(
     points,
@@ -17,7 +15,7 @@ def split_polygon_by_bbox_grid_merge_small(
 ):
     points = np.asarray(points)
 
-    # 兼容 [2, N] 和 [N, 2]
+    # Accept [2, N] or [N, 2]
     if points.shape[0] == 2:
         x = points[0]
         y = points[1]
@@ -27,7 +25,7 @@ def split_polygon_by_bbox_grid_merge_small(
     else:
         raise ValueError("points should have shape [2, N] or [N, 2].")
 
-    # 原始 polygon
+    # Input polygon
     poly = Polygon(np.column_stack([x, y]))
 
     if not poly.is_valid:
@@ -36,7 +34,7 @@ def split_polygon_by_bbox_grid_merge_small(
     if poly.is_empty:
         return [], [], []
 
-    # bounding box
+    # Bounding box
     x_min, y_min, x_max, y_max = poly.bounds
     print(x_max-x_min, y_max-y_min)
     print((x_max-x_min) / (y_max-y_min))
@@ -49,12 +47,10 @@ def split_polygon_by_bbox_grid_merge_small(
     cell_area = dx * dy
     small_area_thresh = area_ratio_thresh * cell_area
 
-    # grid_polys[i][j]:
-    # i: 从左到右, 0 ~ num_x-1
-    # j: 从下到上, 0 ~ num_y-1
+    # grid_polys[i][j]: i = column (left->right), j = row (bottom->top)
     grid_polys = [[None for _ in range(num_y)] for _ in range(num_x)]
 
-    # 先保存每个格子和原 polygon 的交集
+    # Intersect each grid cell with the polygon
     for i in range(num_x):
         for j in range(num_y):
             cell = box(
@@ -71,7 +67,7 @@ def split_polygon_by_bbox_grid_merge_small(
             else:
                 grid_polys[i][j] = inter
 
-    # 合并小面积 polygon
+    # Merge small pieces into a horizontal neighbor
     for j in range(num_y):
         for i in range(num_x):
             geom = grid_polys[i][j]
@@ -81,7 +77,7 @@ def split_polygon_by_bbox_grid_merge_small(
 
             if geom.area < small_area_thresh:
 
-                # 优先合并到右边
+                # Prefer merging into the right neighbor
                 merged = False
 
                 if i + 1 < num_x:
@@ -92,7 +88,7 @@ def split_polygon_by_bbox_grid_merge_small(
                         grid_polys[i][j] = None
                         merged = True
 
-                # 如果右边没有，就合并到左边
+                # Otherwise merge into the left neighbor
                 if not merged and i - 1 >= 0:
                     left_geom = grid_polys[i - 1][j]
 
@@ -101,7 +97,7 @@ def split_polygon_by_bbox_grid_merge_small(
                         grid_polys[i][j] = None
                         merged = True
 
-                # 如果左右都没有，就保留
+                # No neighbor: keep as is
                 if not merged:
                     grid_polys[i][j] = geom
 
@@ -110,10 +106,7 @@ def split_polygon_by_bbox_grid_merge_small(
     mesh_coords = []
 
     def add_polygon_coords(p, mesh_coord):
-        """
-        p: 一个 Polygon
-        mesh_coord: 对应 grid coordinate，例如 (1, 1)
-        """
+        """Append exterior coords of Polygon `p` with its grid coord, e.g. (1, 1)."""
         if p.is_empty or p.area <= 0:
             return
 
@@ -127,10 +120,7 @@ def split_polygon_by_bbox_grid_merge_small(
         mesh_coords.append(mesh_coord)
 
     def extract_polygons(geom, mesh_coord):
-        """
-        从 Polygon / MultiPolygon / GeometryCollection 中提取 polygon，
-        并给每个输出 polygon 记录相同的 mesh_coord。
-        """
+        """Add every polygon in a (Multi)Polygon/GeometryCollection, all tagged with mesh_coord."""
         if geom is None or geom.is_empty:
             return
 
@@ -150,11 +140,11 @@ def split_polygon_by_bbox_grid_merge_small(
                     for p in g.geoms:
                         add_polygon_coords(p, mesh_coord)
 
-    # 最后从左上角开始，逐行输出
+    # Output row by row, starting at the top-left
     for j in reversed(range(num_y)):
         for i in range(num_x):
 
-            # 左上角是 (1, 1)
+            # Top-left cell is (1, 1)
             mesh_coord = (i + 1, num_y - j)
 
             extract_polygons(
@@ -166,41 +156,32 @@ def split_polygon_by_bbox_grid_merge_small(
 
 
 def parallelogram_to_capsule(x4, y4, h=4.0, n_arc=40):
-    """
-    把平行四边形两端改成内部半圆。
-    
-    半圆满足：
-    1. 半径 r = h / 2
-    2. 半圆与上下两条长边相切
-    3. 半圆整体不超过原来的平行四边形
-    
-    Parameters
-    ----------
-    x4, y4 : list or ndarray
-        原平行四边形四个点坐标。
-    h : float
-        平行四边形高度，默认 4。
-    n_arc : int
-        每个半圆采样点数。
-    
-    Returns
-    -------
-    x_new, y_new : list
-        新多边形坐标。
+    """Replace both ends of a parallelogram with inscribed semicircles (capsule shape).
+
+    Each semicircle has radius h/2, is tangent to both long edges, and stays
+    inside the original parallelogram.
+
+    Args:
+        x4, y4: coordinates of the 4 parallelogram vertices.
+        h: parallelogram height (distance between long edges).
+        n_arc: number of sample points per semicircle.
+
+    Returns:
+        x_new, y_new: lists of capsule polygon coordinates.
     """
 
     pts = np.column_stack([x4, y4]).astype(float)
 
-    # ---------- 1. 按角度排序四个点 ----------
+    # 1. Sort vertices by angle around centroid
     origin = pts.mean(axis=0)
     ang = np.arctan2(pts[:, 1] - origin[1], pts[:, 0] - origin[0])
     pts = pts[np.argsort(ang)]
 
-    # ---------- 2. 找长边方向 ----------
+    # 2. Find long-edge direction
     edges = np.roll(pts, -1, axis=0) - pts
     lens = np.linalg.norm(edges, axis=1)
 
-    # 两组对边：(0,2) 和 (1,3)
+    # Opposite edge pairs: (0,2) and (1,3)
     len_02 = 0.5 * (lens[0] + lens[2])
     len_13 = 0.5 * (lens[1] + lens[3])
 
@@ -211,7 +192,7 @@ def parallelogram_to_capsule(x4, y4, h=4.0, n_arc=40):
         long_edge_ids = [1, 3]
         end_edge_ids = [0, 2]
 
-    # 长边方向 u
+    # Unit long-edge direction u (average of both long edges)
     e1 = edges[long_edge_ids[0]]
     e2 = -edges[long_edge_ids[1]]
 
@@ -221,12 +202,10 @@ def parallelogram_to_capsule(x4, y4, h=4.0, n_arc=40):
     u = u + e2
     u = u / np.linalg.norm(u)
 
-    # 法向方向 n，也就是高度方向
+    # Normal n (height direction)
     n = np.array([-u[1], u[0]])
 
-    # ---------- 3. 转到局部坐标 ----------
-    # s: 沿长边方向
-    # t: 沿高度方向
+    # 3. Local coords: s along u, t along n
     rel = pts - origin
     s_all = rel @ u
     t_all = rel @ n
@@ -234,7 +213,7 @@ def parallelogram_to_capsule(x4, y4, h=4.0, n_arc=40):
     t_mid = 0.5 * (t_all.max() + t_all.min())
     r = h / 2.0
 
-    # ---------- 4. 拟合两条端边 ----------
+    # 4. Fit the two end edges
     end_lines = []
 
     for idx in end_edge_ids:
@@ -250,8 +229,7 @@ def parallelogram_to_capsule(x4, y4, h=4.0, n_arc=40):
         s2 = B_rel @ u
         t2 = B_rel @ n - t_mid
 
-        # 端边在局部坐标下写成：
-        # s = a + q * t
+        # End edge in local coords: s = a + q * t
         q = (s2 - s1) / (t2 - t1)
         a = s1 - q * t1
 
@@ -259,73 +237,59 @@ def parallelogram_to_capsule(x4, y4, h=4.0, n_arc=40):
 
         end_lines.append((s_mean, a, q))
 
-    # 左端和右端
+    # Order as left end, right end
     end_lines = sorted(end_lines, key=lambda item: item[0])
 
     _, a_left, q_left = end_lines[0]
     _, a_right, q_right = end_lines[1]
 
-    # ---------- 5. 计算半圆圆心 ----------
-    # 关键修正：
-    # 为了保证半圆不超过原四边形，需要把圆心向内部移动。
-    #
-    # 左端：
-    # s_center = a_left + r * sqrt(1 + q_left^2)
-    #
-    # 右端：
-    # s_center = a_right - r * sqrt(1 + q_right^2)
+    # 5. Semicircle centers, shifted inward so arcs stay inside:
+    #    left:  s_c = a_left  + r * sqrt(1 + q_left^2)
+    #    right: s_c = a_right - r * sqrt(1 + q_right^2)
 
     c_left_s = a_left + r * np.sqrt(1.0 + q_left ** 2)
     c_right_s = a_right - r * np.sqrt(1.0 + q_right ** 2)
 
-    if c_left_s >= c_right_s:
-        raise ValueError(
-            "两端半圆发生重叠，说明这个平行四边形长度不够，"
-            "无法在内部放下两个半径为 h/2 的半圆。"
-        )
+    # 6. Build points (top edge t = +r, bottom edge t = -r)
 
-    # ---------- 6. 生成点 ----------
-    # 上边：t = +r
-    # 下边：t = -r
-
-    # 右半圆：从上到下，向右鼓出
+    # Right arc: top to bottom, bulging right
     theta_right = np.linspace(np.pi / 2, -np.pi / 2, n_arc)
     right_s = c_right_s + r * np.cos(theta_right)
     right_t = r * np.sin(theta_right)
 
-    # 左半圆：从下到上，向左鼓出
+    # Left arc: bottom to top, bulging left
     theta_left = np.linspace(-np.pi / 2, np.pi / 2, n_arc)
     left_s = c_left_s - r * np.cos(theta_left)
     left_t = r * np.sin(theta_left)
 
-    # 组合新多边形
+    # Assemble the capsule polygon
     s_new = []
     t_new = []
 
-    # 左上点
+    # Top-left
     s_new.append(c_left_s)
     t_new.append(r)
 
-    # 右上点
+    # Top-right
     s_new.append(c_right_s)
     t_new.append(r)
 
-    # 右端半圆
+    # Right arc
     s_new.extend(right_s.tolist())
     t_new.extend(right_t.tolist())
 
-    # 左下点
+    # Bottom-left
     s_new.append(c_left_s)
     t_new.append(-r)
 
-    # 左端半圆
+    # Left arc
     s_new.extend(left_s.tolist())
     t_new.extend(left_t.tolist())
 
     s_new = np.array(s_new)
     t_new = np.array(t_new)
 
-    # ---------- 7. 转回全局 xy ----------
+    # 7. Back to global xy
     pts_new = (
         origin[None, :]
         + s_new[:, None] * u[None, :]
@@ -339,15 +303,7 @@ def parallelogram_to_capsule(x4, y4, h=4.0, n_arc=40):
 
 
 def polygon_to_xy(polygon, xs_list, ys_list):
-    """
-    Converts a Polygon or MultiPolygon to x, y coordinate arrays
-    and appends them to xs_list and ys_list.
-
-    Parameters:
-        polygon (Polygon or MultiPolygon): The input geometry.
-        xs_list (list): List to append x-coordinates (as arrays).
-        ys_list (list): List to append y-coordinates (as arrays).
-    """
+    """Append exterior x/y arrays of a Polygon or MultiPolygon to xs_list/ys_list."""
     if polygon.is_empty:
         return
 
@@ -364,30 +320,34 @@ def polygon_to_xy(polygon, xs_list, ys_list):
                 ys_list.append(y)
 
 
-def couplers_coor_full_color_customize_AUO_mesh(
+def couplers_coor_full_color_customize_mesh(
         FoV_x, FoV_y, n_g, t, num_FC_x, num_FC_y, num_OC_x, num_OC_y, lmd,
         x_eb, y_eb, er, Lambda_ic, phi_ic, Lambda_oc, phi_oc, 
         x_ic0, y_ic0, x_eb0, y_eb0,
         num_FOV_x = 120, num_FOV_y = 80):
-    """## Design goal of waveguide"""
-    # Field of View (FoV)
-    FoV_x = FoV_x * deg  # AR=4/3; FoV_x=40*deg;
+    """Build in/fold/out-coupler geometry, meshes, effective regions and k-space LUTs.
+
+    Angles in deg (converted internally), lengths in mm. See the return
+    statement for the output list.
+    """
+    # Field of view (deg -> rad)
+    FoV_x = FoV_x * deg  # e.g. AR=4/3, FoV_x=40 deg
     FoV_y = FoV_y * deg
-    FoV_X = np.linspace(-FoV_x / 2, FoV_x / 2, 50)  # coordinates for each FoV point
+    FoV_X = np.linspace(-FoV_x / 2, FoV_x / 2, 50)  # FoV sample angles
     FoV_Y = np.linspace(-FoV_y / 2, FoV_y / 2, 50)
 
-    # Wavelength (BGR)
+    # Free-space wavenumbers (BGR)
     k0 = 2 * np.pi / lmd
 
-    # Substrate parameters
+    # Substrate
     n_air = 1
     x = 60
     y = 50  # glass size
 
-    # Input pupil size (circular) in mm
+    # Circular input pupil (mm)
     r = 2  # radius
 
-    # Input pupil position
+    # Input pupil outline
     n = 100  # number of points
     t_ic = np.linspace(0, 2 * np.pi, n)
     X_ic = x_ic0 + r * np.sin(t_ic)
@@ -397,7 +357,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
     X_eb = np.array([-x_eb / 2, -x_eb / 2, x_eb / 2, x_eb / 2]) + x_eb0
     Y_eb = np.array([-y_eb / 2, y_eb / 2, y_eb / 2, -y_eb / 2]) + y_eb0
 
-    # Out-coupler size (mm)
+    # Out-coupler size (mm): eyebox + FoV spread at eye relief er
     x_oc = np.tan(FoV_x / 2) * abs(er) * 2 + x_eb
     y_oc = np.tan(FoV_y / 2) * abs(er) * 2 + y_eb
 
@@ -407,42 +367,42 @@ def couplers_coor_full_color_customize_AUO_mesh(
 
     # print(X_oc, Y_oc)
 
-    # Maximum and minimum TIR angle for design
-    theta_min = np.arcsin(n_air / n_g)  # minimum TIR angle
-    theta_max = np.arctan(r / t)        # maximum TIR angle if pupil is continuous at largest TIR angle
+    # TIR angle limits
+    theta_min = np.arcsin(n_air / n_g)  # critical angle
+    theta_max = np.arctan(r / t)        # max angle keeping the pupil continuous
 
-    """## Checking periods of input and output coupler for designed FoV"""
+    """## Input/output coupler periods"""
 
-    # Horizontal period and k_g direction of input coupler
+    # Input coupler period and grating-vector direction
     Lambda_ic = Lambda_ic
     phi_ic = phi_ic * deg
 
-    # Horizontal period and k_g direction of output coupler
+    # Output coupler period and grating-vector direction
     Lambda_oc = Lambda_oc
     phi_oc = phi_oc * deg
 
-    # Incoupler k vector
+    # In-coupler grating vector
     kg_ic = 2 * np.pi / Lambda_ic
     kgx_ic = kg_ic * np.cos(phi_ic)
     kgy_ic = kg_ic * np.sin(phi_ic)
 
-    # Reverse direction of outcoupler k vector
+    # Out-coupler grating vector (reversed)
     kg_oc = 2 * np.pi / Lambda_oc
     kgx_oc = kg_oc * np.cos(phi_oc + 180 * deg)
     kgy_oc = kg_oc * np.sin(phi_oc + 180 * deg)
 
-    """## Calculating period and shape of folding couplers"""
+    """## Fold coupler period and shape"""
 
-    # k-vector and horizontal period of folding coupler
+    # Fold coupler grating vector closes the k-loop: k_fc = k_oc - k_ic
     kgx_fc = kgx_oc - kgx_ic
     kgy_fc = kgy_oc - kgy_ic
     Lambda_fc = 2 * np.pi / np.sqrt(kgx_fc**2 + kgy_fc**2)
     # print(Lambda_fc)
-    phi_fc = np.arctan2(kgy_fc, kgx_fc)  # use arctan2 for stability
+    phi_fc = np.arctan2(kgy_fc, kgx_fc)
 
     kk = 0
 
-    # Preallocate result arrays
+    # Preallocate k-vector arrays, shape (n_lmd, n_FoV)
     kx0 = np.zeros((len(lmd), len(FoV_X)*len(FoV_Y)))
     ky0 = np.zeros((len(lmd), len(FoV_X)*len(FoV_Y)))
     kx_ic = np.zeros_like(kx0)
@@ -461,22 +421,22 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 kx0[num_lmd,kk] = n_air * k0[num_lmd] * np.sin(th_inc) * np.cos(phi_inc)
                 ky0[num_lmd,kk] = n_air * k0[num_lmd] * np.sin(th_inc) * np.sin(phi_inc)
 
-                # k-vector after incoupler
+                # k-vector after in-coupler
                 kx_ic[num_lmd,kk] = kx0[num_lmd,kk] + kgx_ic
                 ky_ic[num_lmd,kk] = ky0[num_lmd,kk] + kgy_ic
                 kz_ic = np.sqrt(k0[num_lmd]**2 * n_g**2 - kx_ic[num_lmd,kk]**2 - ky_ic[num_lmd,kk]**2)
 
-                # tangent lines of input pupil for different FoV after input coupler
+                # Pupil tangent lines along the in-coupled direction: y = k1*x + b
                 k1 = ky_ic[num_lmd,kk] / kx_ic[num_lmd,kk]
                 b11 = y_ic0 - k1 * x_ic0 + r * np.sqrt(1 + k1**2)
                 b12 = y_ic0 - k1 * x_ic0 - r * np.sqrt(1 + k1**2)
 
-                # k-vector after folding
+                # k-vector after fold coupler
                 kx_fc[num_lmd,kk] = kx_ic[num_lmd,kk] + kgx_fc
                 ky_fc[num_lmd,kk] = ky_ic[num_lmd,kk] + kgy_fc
                 kz_fc = np.sqrt(k0[num_lmd]**2 * n_g**2 - kx_fc[num_lmd,kk]**2 - ky_fc[num_lmd,kk]**2)
 
-                # position of each edge
+                # Eyebox corners shifted by FoV at eye relief
                 dx = er * np.tan(th_inc) * np.cos(phi_inc)
                 dy = er * np.tan(th_inc) * np.sin(phi_inc)
 
@@ -489,7 +449,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 x_ed_right_t = x_eb0 + x_eb / 2 + dx
                 y_ed_right_t = y_eb0 + y_eb / 2 + dy
 
-                # tangent lines of output coupler for different FoV after folding coupler
+                # Out-coupler region tangent lines along the folded direction
                 k2 = ky_fc[num_lmd,kk] / kx_fc[num_lmd,kk]
                 if k2 <= 0:
                     b21 = y_ed_left_b - k2 * x_ed_left_b
@@ -498,7 +458,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
                     b21 = y_ed_left_t - k2 * x_ed_left_t
                     b22 = y_ed_right_b - k2 * x_ed_right_b
 
-                # intersection points of two lines (x = (b2 - b1)/(k1 - k2))
+                # Line intersections: x = (b2 - b1) / (k1 - k2)
                 # for b1 in [b11, b12]:
                 #     for b2 in [b22, b21]:
                 #         x_inter = (b2 - b1) / (k1 - k2)
@@ -518,9 +478,9 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 y_f.extend(y_capsule)
             kk += 1
 
-    """## Generate 9 FoV for optimization"""
+    """## 9 FoV samples for optimization"""
 
-    # Generate 9 FoVs
+    # 3x3 FoV grid (corners, edges, center)
     FoV_X_9c = np.array([
         -FoV_x / 2, np.finfo(float).eps, FoV_x / 2,
         -FoV_x / 2, np.finfo(float).eps, FoV_x / 2,
@@ -536,7 +496,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
     FoV_y_600c = np.linspace(-FoV_y / 2, FoV_y / 2, num_FOV_y)
     FoV_X_600c, FoV_Y_600c = np.meshgrid(FoV_x_600c, FoV_y_600c, indexing='ij')
 
-    # Compute convex hull of the folded coupling region
+    # Convex hull of the fold-coupler region
     x_coor_all = []
     y_coor_all = []
     x_f = np.array(x_f)
@@ -547,14 +507,14 @@ def couplers_coor_full_color_customize_AUO_mesh(
     x_coor_all.extend(x_f[bd])
     y_coor_all.extend(y_f[bd])
 
-    # Rotate the folding region
+    # Rotate the fold region
     points = np.vstack((x_f, y_f))[:, bd]
     angle = phi_ic # np.pi / 2 + phi_ic
     rotation_2d = np.array([[np.cos(angle), np.sin(angle)],
                 [-np.sin(angle), np.cos(angle)]])
     rotated_points = rotation_2d @ points
 
-    # Define slicing region
+    # Slicing bounds
     start_line = np.max(rotated_points[1, :])
     end_line = np.min(rotated_points[1, :])
     slice_width = (start_line - end_line)/(2+ 0.001)
@@ -563,13 +523,13 @@ def couplers_coor_full_color_customize_AUO_mesh(
     if end_width < slice_width / 4:
         num_slices -= 1
 
-    # Preallocate arrays for FoV shape
+    # Per-FoV fold-coupler quads, shape (9*n_lmd, 4)
     x_fc_FOV = np.zeros((len(FoV_Y_9c)*len(lmd), 4))
     y_fc_FOV = np.zeros((len(FoV_Y_9c)*len(lmd), 4))
     kx0_9c = np.zeros(len(FoV_Y_9c)*len(lmd))
     ky0_9c = np.zeros(len(FoV_Y_9c)*len(lmd))
 
-    # Compute shape for each 9 FoV region
+    # Fold-coupler quad for each of the 9 FoVs
     for ii in range(len(FoV_Y_9c)):
         for num_lmd in range(len(lmd)):
             th_inc = np.arctan(np.sqrt(np.tan(FoV_X_9c[ii])**2 + np.tan(FoV_Y_9c[ii])**2))
@@ -620,7 +580,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
             y_fc_FOV[len(lmd)*ii+num_lmd, 2] = k1 * x_fc_FOV[len(lmd)*ii+num_lmd, 2] + b12
             y_fc_FOV[len(lmd)*ii+num_lmd, 3] = k1 * x_fc_FOV[len(lmd)*ii+num_lmd, 3] + b12
 
-    # Store valid slice polygons
+    # Collect slice polygons and IC+FC effective-region points
     points_x_FOV_fc = []
     points_y_FOV_fc = [] 
     effective_x_FOV_fc = []
@@ -650,14 +610,14 @@ def couplers_coor_full_color_customize_AUO_mesh(
     # plt.fill(eff_reg2_x, eff_reg2_y, 'r', alpha=0.3, edgecolor='black')
 
     for i in range(1, num_slices + 1):
-        # Current slice y-bounds in rotated coordinates
+        # Slice y-bounds (rotated frame)
         col_start = start_line - (i - 1) * slice_width
         col_end = start_line - i * slice_width
 
         points_x = rotated_points[0, :]
         points_y = rotated_points[1, :]
 
-        # Polygon of the current folded region
+        # Fold region polygon
         poly_fc = Polygon(np.column_stack((points_x, points_y)))
 
         # Clip polygon between the top and bottom lines
@@ -676,7 +636,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
         if clipped.is_empty:
             continue
 
-        # Convert back to original coordinates
+        # Extract exterior coords (first part if MultiPolygon)
         if clipped.geom_type == 'Polygon':
             coords = np.array(clipped.exterior.coords).T
         elif clipped.geom_type == 'MultiPolygon':
@@ -701,13 +661,13 @@ def couplers_coor_full_color_customize_AUO_mesh(
         num_y=num_FC_y
     )
 
-    # === Rotate out-coupler polygon ===
+    # === Out-coupler polygon ===
     points_oc = np.vstack((X_oc, Y_oc)).T
     hull_oc = ConvexHull(points_oc)
     bd = hull_oc.vertices
     points = np.vstack((X_oc[bd], Y_oc[bd]))
 
-    # Rotate the out-coupler region
+    # Rotate out-coupler region
     angle_oc = 3 * np.pi / 2 + phi_oc
     rotation_2d_oc = np.array([
         [np.cos(angle_oc), np.sin(angle_oc)],
@@ -715,7 +675,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
     ])
     rotated_oc = rotation_2d_oc @ points
 
-    # Define slicing parameters
+    # Slicing bounds
     start_line = np.max(rotated_oc[1, :])
     end_line = np.min(rotated_oc[1, :])
     slice_width = (start_line - end_line)/(2 + 0.001)
@@ -724,7 +684,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
     if end_width < slice_width / 4:
         num_slices -= 1
 
-    # Effective out-coupler region polygons
+    # Effective out-coupler quads for the 9 FoVs (shifted eyebox)
     x_oc_FOV = np.zeros((len(FoV_Y_9c), 4))
     y_oc_FOV = np.zeros((len(FoV_Y_9c), 4))
     for j in range(len(FoV_Y_9c)):
@@ -748,7 +708,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
             y_eb0 + y_eb/2 + dy
         ])
 
-    # Effective out-coupler region polygons
+    # Effective out-coupler quads and x/y min-max on the dense FoV grid
     x_oc_FOV_600c = np.zeros((len(FoV_x_600c), len(FoV_y_600c), 4))
     y_oc_FOV_600c = np.zeros((len(FoV_x_600c), len(FoV_y_600c), 4))
     x_oc_FOV_600c_max_min = np.zeros((len(FoV_x_600c), len(FoV_y_600c), 2))
@@ -781,7 +741,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
             y_oc_FOV_600c_max_min[i, j, 0] = y_eb0 - y_eb/2 + dy
             y_oc_FOV_600c_max_min[i, j, 1] = y_eb0 + y_eb/2 + dy
 
-    # Highlight combined region
+    # Whole-system effective region (convex hull of all parts)
     points_x_FOV_oc = []
     points_y_FOV_oc = []
     
@@ -829,7 +789,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
         if clipped.is_empty:
             continue
 
-        # Handle multi-polygon case
+        # Extract exterior coords (first part if MultiPolygon)
         if clipped.geom_type == 'Polygon':
             coords = np.array(clipped.exterior.coords).T
         elif clipped.geom_type == 'MultiPolygon':
@@ -891,7 +851,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 kx = n_air * k0[num_lmd] * np.sin(th_in_ic[num_lmd, i, j]) * np.cos(phi_in_ic[num_lmd, i, j])
                 ky = n_air * k0[num_lmd] * np.sin(th_in_ic[num_lmd, i, j]) * np.sin(phi_in_ic[num_lmd, i, j])
 
-                # center k-vector block polar angle in glass & te tm reflection
+                # Refracted polar angle in glass and TE/TM Fresnel reflection
                 th_glass = np.arcsin(np.sin(th_in_ic[num_lmd, i, j])/n_g)
                 th_out_oc_glow[num_lmd, i, j] = th_glass
                 r_TE = (n_g*np.cos(th_glass)-np.cos(th_in_ic[num_lmd, i, j]))/(n_g*np.cos(th_glass)+np.cos(th_in_ic[num_lmd, i, j]))
@@ -901,7 +861,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 lut_Fresnel[i, j, 2] = 2 * t  * np.tan(th_glass) * np.cos(phi_in_ic[num_lmd, i, j])
                 lut_Fresnel[i, j, 3] = 2 * t  * np.tan(th_glass) * np.cos(phi_in_ic[num_lmd, i, j])
 
-                # after input coupler (for opposite FC)
+                # After in-coupler, -1 order (toward opposite FC)
                 kxg_ic = kx - kgx_ic
                 kyg_ic = ky - kgy_ic
                 kzg_ic = np.sqrt(k0[num_lmd]**2 * n_g**2 - kxg_ic**2 - kyg_ic**2)
@@ -911,7 +871,7 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 lut_gap[num_lmd, i, j, 4] = 2 * t * np.tan(th_out_ic2[num_lmd, i, j]) * np.cos(phi_out_ic2[num_lmd, i, j])
                 lut_gap[num_lmd, i, j, 5] = 2 * t * np.tan(th_out_ic2[num_lmd, i, j]) * np.sin(phi_out_ic2[num_lmd, i, j])
 
-                # after input coupler
+                # After in-coupler, +1 order
                 kxg_ic = kx + kgx_ic
                 kyg_ic = ky + kgy_ic
                 kzg_ic = np.sqrt(k0[num_lmd]**2 * n_g**2 - kxg_ic**2 - kyg_ic**2)
@@ -921,14 +881,14 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 lut_gap[num_lmd, i, j, 0] = 2 * t * np.tan(th_out_ic[num_lmd, i, j]) * np.cos(phi_out_ic[num_lmd, i, j])
                 lut_gap[num_lmd, i, j, 1] = 2 * t * np.tan(th_out_ic[num_lmd, i, j]) * np.sin(phi_out_ic[num_lmd, i, j])
 
-                # after folding-coupler
+                # After fold coupler
                 kxg_fc = kxg_ic + kgx_fc
                 kyg_fc = kyg_ic + kgy_fc
                 kzg_fc = np.sqrt(k0[num_lmd]**2 * n_g**2 - kxg_fc**2 - kyg_fc**2)
                 th_out_fc[num_lmd, i, j] = np.arctan(np.sqrt((kxg_fc**2 + kyg_fc**2) / kzg_fc**2))
                 phi_out_fc[num_lmd, i, j] = np.arctan2(kyg_fc, kxg_fc)
 
-                # after out-coupler
+                # After out-coupler (2nd order)
                 kxg_oc = kxg_fc - 2*kgx_oc
                 kyg_oc = kyg_fc - 2*kgy_oc
                 kzg_oc = np.sqrt(k0[num_lmd]**2 * n_g**2 - kxg_oc**2 - kyg_oc**2)
@@ -965,42 +925,42 @@ def couplers_coor_full_color_customize_AUO_mesh(
                 delta_p = 2 * np.arctan(n_g * sqrt_term / np.cos(th_out_oc[num_lmd, i, j]))
                 lut_TIR[num_lmd, i, j, 3] = delta_s - delta_p
     
-    # generate IC coordinates
+    # IC outline
     IC = np.stack((X_ic, Y_ic), axis=1)
 
-    # generate FC coordinates and offset
+    # FC mesh vertices (flattened) and per-polygon offsets
     FC_x = np.concatenate(points_x_FOV_fc)
     FC_y = np.concatenate(points_y_FOV_fc)
     FC = np.stack((FC_x, FC_y), axis=1)
     lengths = [len(arr) for arr in points_x_FOV_fc]
     FC_offset = np.cumsum([0] + lengths)
 
-    # generate OC coordinates and offset
+    # OC mesh vertices (flattened) and per-polygon offsets
     OC_x = np.concatenate(points_x_FOV_oc)
     OC_y = np.concatenate(points_y_FOV_oc)
     OC = np.stack((OC_x, OC_y), axis=1)
     lengths = [len(arr) for arr in points_x_FOV_oc]
     OC_offset = np.cumsum([0] + lengths)
 
-    # generate the whole effective region
+    # Whole-system effective region
     eff_reg1 = np.stack((effective_x, effective_y), axis=1)
 
-    # generate effective region for IC and FC
+    # IC+FC effective region
     eff_reg2 = np.stack((eff_reg2_x, eff_reg2_y), axis=1)
 
-    # generate effective out-coupled region and the range (min-max) for 600 FoVS
+    # Per-FoV out-coupled regions and their x/y min-max on the dense FoV grid
     eff_reg_FOV = np.stack((x_oc_FOV_600c, y_oc_FOV_600c), axis=-1)
     eff_reg_FOV_range = np.concatenate((x_oc_FOV_600c_max_min, y_oc_FOV_600c_max_min), axis=2)
 
-    return (IC, # coordinates of in-coupler (mm)
-            FC, FC_offset, # coordinates of folding-couplers (mm)
-            OC, OC_offset, # coordinates of out-couplers (mm)
-            mesh_coords_fc, mesh_coords_oc,
-            eff_reg1, # effective regions for the whole system (mm)
-            eff_reg2, # effective regions for IC&FC (mm)
-            eff_reg_FOV, eff_reg_FOV_range, # effective out-coupled regions (mm)
-            lut_TIR, lut_gap, lut_Fresnel, # Look-up table for TIR phase shift (rad) and propagation direction (mm)
-            Lambda_ic, phi_ic, Lambda_fc, phi_fc, Lambda_oc, phi_oc, n_g, lmd, # grating orientation (rad) and period (nm)
-            th_in_ic, phi_in_ic, th_out_ic, phi_out_ic, th_out_fc, phi_out_fc, # corresponding polar and azimuth angles (rad) for 600 FoVs (global coordinate)
-            th_out_ic2, phi_out_ic2, th_out_oc, phi_out_oc, th_out_oc_glow, # 2nd order corresponding polar and azimuth angles (rad)
+    return (IC, # in-coupler outline (mm)
+            FC, FC_offset, # fold-coupler mesh (mm)
+            OC, OC_offset, # out-coupler mesh (mm)
+            mesh_coords_fc, mesh_coords_oc, # grid indices per mesh cell
+            eff_reg1, # whole-system effective region (mm)
+            eff_reg2, # IC+FC effective region (mm)
+            eff_reg_FOV, eff_reg_FOV_range, # per-FoV out-coupled regions (mm)
+            lut_TIR, lut_gap, lut_Fresnel, # LUTs: TIR phase shift (rad), bounce step (mm), Fresnel
+            Lambda_ic, phi_ic, Lambda_fc, phi_fc, Lambda_oc, phi_oc, n_g, lmd, # grating periods (nm), orientations (rad)
+            th_in_ic, phi_in_ic, th_out_ic, phi_out_ic, th_out_fc, phi_out_fc, # polar/azimuth angles (rad) on dense FoV grid, global frame
+            th_out_ic2, phi_out_ic2, th_out_oc, phi_out_oc, th_out_oc_glow, # other-order polar/azimuth angles (rad)
             kx0, ky0, kx_ic, ky_ic, kx_fc, ky_fc) # k-vectors

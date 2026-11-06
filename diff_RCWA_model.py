@@ -15,7 +15,7 @@ class SRGPermittivity(nn.Module):
 
     @staticmethod
     def soft_interval(x, left, right, s):
-        # x: (X,1), left/right: (1,Nz) -> broadcast => (X,Nz)
+        # x: (X,1); left/right: (1,Nz) -> (X,Nz)
         return torch.sigmoid((x - left) / s) * torch.sigmoid((right - x) / s)
 
     def forward(self, n_groove, n_ridge, front, back, fill_factor, Lx, d):
@@ -31,18 +31,18 @@ class SRGPermittivity(nn.Module):
         dz = d / self.Nz
         z = (torch.arange(self.Nz, device=device, dtype=dtype) * dz).view(1, self.Nz)  # (1,Nz)
 
-        # critical points
+        # ridge edges at z = 0
         x1 = torch.zeros((), device=device, dtype=dtype)
         x2 = x1 + fill_factor * Lx
 
-        # trapezoid boundaries
+        # slanted ridge edges per z-slice
         left  = z * torch.tan(front) + x1      # (1,Nz)
         right = z * torch.tan(back)  + x2      # (1,Nz)
 
         x7 = torch.linspace(-3.0 * Lx, 4.0 * Lx, 7 * self.Nx, device=device, dtype=dtype)
         x7 = x7.view(7 * self.Nx, 1)  # (7Nx,1)
 
-        dx_eff = (4.0 * Lx - (-3.0 * Lx)) / (7 * self.Nx - 1)  # (7Lx)/(7Nx-1)
+        dx_eff = (4.0 * Lx - (-3.0 * Lx)) / (7 * self.Nx - 1)  # = 7Lx / (7Nx-1)
         s = self.smooth * dx_eff + 1e-12
 
         m7 = self.soft_interval(x7, left, right, s)  # (7Nx, Nz)
@@ -152,10 +152,10 @@ class DifferentiableRCWA1D_Efield(nn.Module):
         M, P, NH = self.M, self.P, self.NH
         # NLAY = Lz.numel()
 
-        # Conv Mats
+        # Permittivity convolution matrices
         ERC = self.convmat_1d_torch_batch(ER, P)
 
-        # K-vectors
+        # Normalized wave vectors
         ur1, ur2 = 1.0, 1.0
         er1, er2 = n1**2, n2**2
         k0 = 2.0 * torch.pi / torch.as_tensor(lam0, device=device, dtype=rtype)
@@ -175,7 +175,7 @@ class DifferentiableRCWA1D_Efield(nn.Module):
         Kx = torch.diag_embed(kx.to(ctype))
         Ky = ky0.to(ctype).unsqueeze(-1) * I
 
-        # Kz and Q0
+        # Kz in ref/trn regions; Q0 of the gap medium
         Kzref = -torch.conj(torch.sqrt((er1 * ur1 + 0j) * I - Kx @ Kx - Ky @ Ky + 1e-12))
         Kztrn =  torch.conj(torch.sqrt((er2 * ur2 + 0j) * I - Kx @ Kx - Ky @ Ky + 1e-12))
 
@@ -188,7 +188,7 @@ class DifferentiableRCWA1D_Efield(nn.Module):
         # ZZ = torch.zeros((theta.size(0), 2 * NH, 2 * NH), dtype=ctype, device=device)
         W0, V0 = II, -1j * Q0
 
-        # Internal Layers SG
+        # Global S-matrix of internal layers
         batch_angle = Kx.size(0)
         n_lay = ERC.size(0)
         nh = ERC.size(1)
@@ -203,11 +203,11 @@ class DifferentiableRCWA1D_Efield(nn.Module):
         k0_c = k0.to(ctype)
 
         for k in range(n_lay):
-            # current layer permittivity convolution matrix: (nh, nh)
+            # convolution matrix of layer k
             E_k = ERC[k].unsqueeze(0).expand(batch_angle, nh, nh)   # (batch_angle, nh, nh)
             Lz_k = Lz[k].to(ctype)                                  # scalar
 
-            # ----- P matrix -----
+            # P matrix
             E_inv_Ky = torch.linalg.solve(E_k, Ky)
             E_inv_Kx = torch.linalg.solve(E_k, Kx)
 
@@ -223,7 +223,7 @@ class DifferentiableRCWA1D_Efield(nn.Module):
 
             Pmat = torch.cat([row1_P, row2_P], dim=-2)   # (batch_angle, 2nh, 2nh)
 
-            # ----- Q matrix -----
+            # Q matrix
             row1_Q = torch.cat([
                 Kx @ Ky,
                 E_k - Kx @ Kx
@@ -236,7 +236,7 @@ class DifferentiableRCWA1D_Efield(nn.Module):
 
             Qm = torch.cat([row1_Q, row2_Q], dim=-2)     # (batch_angle, 2nh, 2nh)
 
-            # ----- eigen decomposition -----
+            # Eigenmodes: W (E-field), V (H-field), lam (eigenvalues)
             OMEGA2 = Pmat @ Qm
             lam2, W = torch.linalg.eig(OMEGA2)
             W = self.fix_phase(W)
@@ -244,17 +244,17 @@ class DifferentiableRCWA1D_Efield(nn.Module):
             lam = torch.sqrt(lam2 + 1e-12j)
             V = Qm @ (W * (1.0 / (lam.unsqueeze(-2) + 1e-12)))
 
-            # ----- A / B -----
+            # A, B: coupling to gap medium
             aa = torch.linalg.solve(W, W0)
             bb = torch.linalg.solve(V, V0)
             A = aa + bb
             B = aa - bb
 
-            # ----- propagation matrix X -----
+            # Propagation matrix X
             exp_diag = torch.exp(-lam * k0_c * Lz_k)     # (batch_angle, 2nh)
             X = torch.diag_embed(exp_diag)                # (batch_angle, 2nh, 2nh)
 
-            # ----- scattering matrix of current layer -----
+            # Layer S-matrix (symmetric: S21 = S12, S22 = S11)
             A_inv_XB = torch.linalg.solve(A, X @ B)
             A_inv_XA = torch.linalg.solve(A, X @ A)
             A_inv_B  = torch.linalg.solve(A, B)
@@ -273,7 +273,7 @@ class DifferentiableRCWA1D_Efield(nn.Module):
 
             SG = self.star_torch(SG, S_layer)
 
-        # Boundary Connect
+        # Connect reflection/transmission regions
         def get_boundary_S(er, ur, Kz, side='ref'):
             Qi = (1.0 / ur) * torch.cat([
                 torch.cat([Kx @ Ky, er * I - Kx @ Kx], dim=-1),
@@ -300,7 +300,7 @@ class DifferentiableRCWA1D_Efield(nn.Module):
         SG = self.star_torch(SR, SG)
         SG = self.star_torch(SG, ST)
 
-        # Source
+        # Source (zeroth order only)
         delta = Kx.new_zeros((theta.size(0), NH, 1))
         delta[:, NH // 2, 0] = 1.0
 
@@ -333,33 +333,33 @@ class DifferentiableRCWA1D_Efield(nn.Module):
         rz = -(1.0 / (kzref_v + 1e-12)) * (kx_diag * rx + ky_diag * ry)
         tz = -(1.0 / (kztrn_v + 1e-12)) * (kx_diag * tx + ky_diag * ty)
 
-        # Build per-order k-vectors: (Nang, NH, 3) for torch.linalg.cross
+        # Per-order k-vectors for cross products
         Kref_NH3 = torch.stack([kx_diag, ky_diag, kzref_v], dim=-1)  # (Nang, NH, 3)
         Ktrn_NH3 = torch.stack([kx_diag, ky_diag, kztrn_v], dim=-1)  # (Nang, NH, 3)
 
         n_neg = -n_hat  # (Nang, 3)
         n_pos =  n_hat  # (Nang, 3)
 
-        # Broadcast normals to (Nang, NH, 3)
+        # Normals broadcast to (Nang, NH, 3)
         nneg_NH3 = n_neg[:, None, :].expand_as(Kref_NH3).to(Kref_NH3.dtype)
         npos_NH3 = n_pos[:, None, :].expand_as(Ktrn_NH3).to(Ktrn_NH3.dtype)
 
-        # ---- Reflection TE basis: teref_hat = normalize( Kref x (-n_hat) )
+        # Reflection TE basis: normalize(Kref x -n_hat)
         teref_hat = torch.linalg.cross(Kref_NH3, nneg_NH3, dim=-1)  # (Nang, NH, 3)
 
-        # fallback if cross is (near) zero: set to [0,1,0]
+        # fall back to [0,1,0] where the cross product vanishes
         te_fallback = teref_hat.new_tensor([0.0, 1.0, 0.0]).view(1, 1, 3).expand_as(teref_hat)
         te_norm = torch.linalg.norm(teref_hat, dim=-1, keepdim=True)  # (Nang, NH, 1)
         mask_te_zero = te_norm < 1e-9
         teref_hat = torch.where(mask_te_zero, te_fallback, teref_hat)
         teref_hat = teref_hat / (torch.linalg.norm(teref_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Reflection TM basis: tmref_hat = normalize( teref_hat x Kref )
+        # Reflection TM basis: normalize(teref_hat x Kref)
         tmref_hat = torch.linalg.cross(teref_hat, Kref_NH3, dim=-1)
         tmref_hat = tmref_hat / (torch.linalg.norm(tmref_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Transmission TE basis: tetrn_hat = normalize( Kref x (+n_hat) )
-        # (matches your numpy: cross(Kref.T, tile(n_hat)))
+        # Transmission TE basis: normalize(Kref x n_hat)
+        # (uses Kref, not Ktrn, to match the NumPy reference)
         tetrn_hat = torch.linalg.cross(Kref_NH3, npos_NH3, dim=-1)  # (Nang, NH, 3)
 
         te_norm_t = torch.linalg.norm(tetrn_hat, dim=-1, keepdim=True)
@@ -367,16 +367,15 @@ class DifferentiableRCWA1D_Efield(nn.Module):
         tetrn_hat = torch.where(mask_te_zero_t, te_fallback, tetrn_hat)
         tetrn_hat = tetrn_hat / (torch.linalg.norm(tetrn_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Transmission TM basis: tmtrn_hat = normalize( tetrn_hat x Ktrn )
+        # Transmission TM basis: normalize(tetrn_hat x Ktrn)
         tmtrn_hat = torch.linalg.cross(tetrn_hat, Ktrn_NH3, dim=-1)
         tmtrn_hat = tmtrn_hat / (torch.linalg.norm(tmtrn_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Build E vectors: (Nang, NH, 3) complex
+        # Complex E-field vectors per order
         Eref_NH3 = torch.stack([rx, ry, rz], dim=-1)  # (Nang, NH, 3)
         Etrn_NH3 = torch.stack([tx, ty, tz], dim=-1)
 
-        # ---- Project onto TE/TM (complex amplitudes): sum(conj(E) * e_hat)
-        # (matches your numpy: E_te = sum(conj(E) * te_hat))
+        # Complex TE/TM amplitudes: sum(conj(E) * e_hat), as in the NumPy reference
         E_te_ref = torch.sum(torch.conj(Eref_NH3) * teref_hat.to(dtype=Eref_NH3.dtype), dim=-1)  # (Nang, NH)
         E_tm_ref = torch.sum(torch.conj(Eref_NH3) * tmref_hat.to(dtype=Eref_NH3.dtype), dim=-1)  # (Nang, NH)
         E_te_trn = torch.sum(torch.conj(Etrn_NH3) * tetrn_hat.to(dtype=Etrn_NH3.dtype), dim=-1)  # (Nang, NH)
@@ -401,7 +400,7 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
     
     @staticmethod
     def soft_interval(x, left, right, s):
-        # x: (X,1), left/right: (1,Nz) -> broadcast => (X,Nz)
+        # x: (X,1); left/right: (1,Nz) -> (X,Nz)
         return torch.sigmoid((x - left) / s) * torch.sigmoid((right - x) / s)
 
     @staticmethod
@@ -450,7 +449,7 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
 
     @staticmethod
     def transfer_to_scatter(T, eps=1e-12):
-        # T: (B, 4nh2, 4nh2) in wave-basis with blocks (2nh x 2nh)
+        # T: (B, N, N) wave-basis transfer matrix, split into (N/2 x N/2) blocks:
         # [ d ] = [T11 T12][ a ]
         # [ b ]   [T21 T22][ c ]
         B, N, _ = T.shape
@@ -524,7 +523,7 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
 
         M, P, NH = self.M, self.P, self.NH
 
-        # K-vectors
+        # Normalized wave vectors
         ur1, ur2 = 1.0, 1.0
         er1, er2 = n1**2, n2**2
         k0 = 2.0 * torch.pi / torch.as_tensor(lam0, device=device, dtype=rtype)
@@ -544,7 +543,7 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         Kx = torch.diag_embed(kx.to(ctype))
         Ky = ky0.to(ctype).unsqueeze(-1) * I
 
-        # Kz and Q0
+        # Kz in ref/trn regions; Q0 of the gap medium
         Kzref = -torch.conj(torch.sqrt((er1 * ur1 + 0j) * I - Kx @ Kx - Ky @ Ky + 1e-12))
         Kztrn =  torch.conj(torch.sqrt((er2 * ur2 + 0j) * I - Kx @ Kx - Ky @ Ky + 1e-12))
 
@@ -557,13 +556,13 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         # ZZ = torch.zeros((theta.size(0), 2 * NH, 2 * NH), dtype=ctype, device=device)
         W0, V0 = II, -1j * Q0
 
-        # Internal Layers SG
+        # Global S-matrix of internal layers
         batch_angle = Kx.size(0)
         nh = NH
 
         dz = torch.as_tensor(d_total / Nz, device=device, dtype=rtype)
 
-        # sampling points in one period for Fourier transform
+        # smoothed ridge profile sampled over one period (for the FFT)
         left = torch.zeros((), device=device, dtype=rtype)
         right = left + fill_factor * Lx
         x = torch.linspace(0, Lx, self.Nx, device=device, dtype=rtype)
@@ -573,9 +572,9 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
 
         er_groove = n_groove**2
         er_ridge = n_ridge**2
-        eps0 = er_groove + m * (er_ridge - er_groove)  # (Nx, Nz)
+        eps0 = er_groove + m * (er_ridge - er_groove)  # (Nx,)
 
-        # base convolution matrix: (P, P)
+        # unshifted layer convolution matrix: (P, P)
         ERC0 = self.convmat_1d_torch_batch(eps0[:, None].to(ctype), P)[0]
         E0 = ERC0.unsqueeze(0).expand(batch_angle, nh, nh)
 
@@ -608,14 +607,14 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         # A0 = aa0 + bb0
         # B0 = aa0 - bb0
 
-        # # 不再构造 X0 对角矩阵
+        # # avoid building the diagonal X0 matrix
         # x0 = torch.exp(-lam * k0.to(ctype) * dz.to(ctype))
         # x0_col = x0.unsqueeze(-1)
 
         # X0A0 = x0_col * A0
         # X0B0 = x0_col * B0
 
-        # # 合并 A0 的 solve
+        # # batch the solves against A0
         # N = A0.shape[-1]
 
         # RHS_A0 = torch.cat([X0B0, X0A0, B0], dim=-1)
@@ -715,7 +714,7 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         mm = torch.arange(-M, M + 1, device=device, dtype=rtype)
         G = 2.0 * torch.pi / torch.as_tensor(Lx, device=device, dtype=rtype)
 
-        # initialize global scattering matrix
+        # global S-matrix starts as identity (no reflection)
         S11g = torch.zeros((batch_angle, 2 * nh, 2 * nh), dtype=ctype, device=device)
         S12g = torch.eye(2 * nh, dtype=ctype, device=device).expand(batch_angle, 2 * nh, 2 * nh)
         S21g = torch.eye(2 * nh, dtype=ctype, device=device).expand(batch_angle, 2 * nh, 2 * nh)
@@ -751,7 +750,7 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         S11g, S12g, S21g, S22g = checkpoint(build_SG_block, S11g, S12g, S21g, S22g, S11_0, S12_0, S21_0, S22_0, G, mm, dz, slant_angle, use_reentrant=False)
         SG = {"S11": S11g, "S12": S12g, "S21": S21g, "S22": S22g}
             
-        # Boundary Connect
+        # Connect reflection/transmission regions
         def get_boundary_S(er, ur, Kz, side='ref'):
             Qi = (1.0 / ur) * torch.cat([
                 torch.cat([Kx @ Ky, er * I - Kx @ Kx], dim=-1),
@@ -778,7 +777,7 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         SG = self.star_torch(SR, SG)
         SG = self.star_torch(SG, ST)
 
-        # Source
+        # Source (zeroth order only)
         delta = Kx.new_zeros((theta.size(0), NH, 1))
         delta[:, NH // 2, 0] = 1.0
 
@@ -811,33 +810,33 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         rz = -(1.0 / (kzref_v + 1e-12)) * (kx_diag * rx + ky_diag * ry)
         tz = -(1.0 / (kztrn_v + 1e-12)) * (kx_diag * tx + ky_diag * ty)
 
-        # Build per-order k-vectors: (Nang, NH, 3) for torch.linalg.cross
+        # Per-order k-vectors for cross products
         Kref_NH3 = torch.stack([kx_diag, ky_diag, kzref_v], dim=-1)  # (Nang, NH, 3)
         Ktrn_NH3 = torch.stack([kx_diag, ky_diag, kztrn_v], dim=-1)  # (Nang, NH, 3)
 
         n_neg = -n_hat  # (Nang, 3)
         n_pos =  n_hat  # (Nang, 3)
 
-        # Broadcast normals to (Nang, NH, 3)
+        # Normals broadcast to (Nang, NH, 3)
         nneg_NH3 = n_neg[:, None, :].expand_as(Kref_NH3).to(Kref_NH3.dtype)
         npos_NH3 = n_pos[:, None, :].expand_as(Ktrn_NH3).to(Ktrn_NH3.dtype)
 
-        # ---- Reflection TE basis: teref_hat = normalize( Kref x (-n_hat) )
+        # Reflection TE basis: normalize(Kref x -n_hat)
         teref_hat = torch.linalg.cross(Kref_NH3, nneg_NH3, dim=-1)  # (Nang, NH, 3)
 
-        # fallback if cross is (near) zero: set to [0,1,0]
+        # fall back to [0,1,0] where the cross product vanishes
         te_fallback = teref_hat.new_tensor([0.0, 1.0, 0.0]).view(1, 1, 3).expand_as(teref_hat)
         te_norm = torch.linalg.norm(teref_hat, dim=-1, keepdim=True)  # (Nang, NH, 1)
         mask_te_zero = te_norm < 1e-9
         teref_hat = torch.where(mask_te_zero, te_fallback, teref_hat)
         teref_hat = teref_hat / (torch.linalg.norm(teref_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Reflection TM basis: tmref_hat = normalize( teref_hat x Kref )
+        # Reflection TM basis: normalize(teref_hat x Kref)
         tmref_hat = torch.linalg.cross(teref_hat, Kref_NH3, dim=-1)
         tmref_hat = tmref_hat / (torch.linalg.norm(tmref_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Transmission TE basis: tetrn_hat = normalize( Kref x (+n_hat) )
-        # (matches your numpy: cross(Kref.T, tile(n_hat)))
+        # Transmission TE basis: normalize(Kref x n_hat)
+        # (uses Kref, not Ktrn, to match the NumPy reference)
         tetrn_hat = torch.linalg.cross(Kref_NH3, npos_NH3, dim=-1)  # (Nang, NH, 3)
 
         te_norm_t = torch.linalg.norm(tetrn_hat, dim=-1, keepdim=True)
@@ -845,16 +844,15 @@ class SlantedDifferentiableRCWA1D_Efield_CKP(nn.Module):
         tetrn_hat = torch.where(mask_te_zero_t, te_fallback, tetrn_hat)
         tetrn_hat = tetrn_hat / (torch.linalg.norm(tetrn_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Transmission TM basis: tmtrn_hat = normalize( tetrn_hat x Ktrn )
+        # Transmission TM basis: normalize(tetrn_hat x Ktrn)
         tmtrn_hat = torch.linalg.cross(tetrn_hat, Ktrn_NH3, dim=-1)
         tmtrn_hat = tmtrn_hat / (torch.linalg.norm(tmtrn_hat, dim=-1, keepdim=True) + 1e-12)
 
-        # ---- Build E vectors: (Nang, NH, 3) complex
+        # Complex E-field vectors per order
         Eref_NH3 = torch.stack([rx, ry, rz], dim=-1)  # (Nang, NH, 3)
         Etrn_NH3 = torch.stack([tx, ty, tz], dim=-1)
 
-        # ---- Project onto TE/TM (complex amplitudes): sum(conj(E) * e_hat)
-        # (matches your numpy: E_te = sum(conj(E) * te_hat))
+        # Complex TE/TM amplitudes: sum(conj(E) * e_hat), as in the NumPy reference
         E_te_ref = torch.sum(torch.conj(Eref_NH3) * teref_hat.to(dtype=Eref_NH3.dtype), dim=-1)  # (Nang, NH)
         E_tm_ref = torch.sum(torch.conj(Eref_NH3) * tmref_hat.to(dtype=Eref_NH3.dtype), dim=-1)  # (Nang, NH)
         E_te_trn = torch.sum(torch.conj(Etrn_NH3) * tetrn_hat.to(dtype=Etrn_NH3.dtype), dim=-1)  # (Nang, NH)

@@ -19,11 +19,11 @@ def save_ckpt(path, step, optimizer, **raw_params):
 def load_ckpt(path, optimizer, **raw_params):
     ckpt = torch.load(path, map_location=raw_params[next(iter(raw_params))].device)
     step = int(ckpt["step"])
-    # load raw params
+    # Restore raw params in place
     with torch.no_grad():
         for k, v in raw_params.items():
             v.copy_(ckpt["raw_params"][k].to(v.device))
-    # load optimizer state (IMPORTANT: after params exist)
+    # Load optimizer state (must come after params exist)
     optimizer.load_state_dict(ckpt["optimizer"])
     return step
 
@@ -120,12 +120,12 @@ def plot_waveguide_structure(waveguide, partition):
     # ax.set_ylim(waveguide.y_min, waveguide.y_max)
     ax.set_zlim(-waveguide.t, waveguide.t + 20)
     ax.set_axis_off()
-    # 2. 计算三个轴实际的物理尺寸跨度
+    # Physical span of each axis
     x_range = waveguide.x_max - waveguide.x_min
     y_range = waveguide.y_max - waveguide.y_min
-    z_range = ax.get_zlim()[1] - ax.get_zlim()[0] # 获取你设置的 Z 轴实际跨度
+    z_range = ax.get_zlim()[1] - ax.get_zlim()[0] # span from set_zlim above
 
-    # 3. 核心：强制 3D 盒子的视觉比例等于物理尺寸比例
+    # Make the 3D box aspect match physical proportions
     ax.set_box_aspect((x_range, y_range, z_range))
     
     plt.draw()
@@ -218,22 +218,22 @@ def compute_eta_prob_from_J(
     # E_in = E_in.to(device=device, dtype=J_all.dtype).clone()
     # dir_in = dir_in.to(device=device, dtype=torch.float64).clone()
 
-    # Jones to field
+    # Apply Jones matrices to the input field
     E_all = torch.einsum("nemij,nj->nemi", J_all, E_in)
 
-    # Flatten to 10 channels
+    # Flatten (R/T x orders) into 10 channels
     E10 = E_all.reshape(N, -1, 2)
 
     # |E|^2
     E2 = (E10.abs()**2).sum(dim=-1)
 
-    # Compute flux factor kz_out/kz_in = cos_out/cos_in * n_out/n_in
+    # Flux factor: kz_out/kz_in = (cos_out/cos_in) * (n_out/n_in)
     cos_in = dir_in[:, 2].abs().clamp_min(eps)
 
     k0 = 2.0 * torch.pi / lam
     k_in = n_in * k0
 
-    # incident tangential
+    # Incident tangential wavevector
     kt_in = dir_in[:, :2] * k_in[:, None]
 
     n_out_ev = torch.tensor([n_out_R, n_out_T], device=device, dtype=torch.float64)
@@ -243,7 +243,7 @@ def compute_eta_prob_from_J(
     kt_out = kt_in[:, None, None, :] + m_vals[None, None, :, None] * K_xy[None, None, None, :]
     kt_out = kt_out.expand(-1, 2, -1, -1)
 
-    # kz_out magnitude from dispersion: kz_out = sqrt(k_out^2 - |kt_out|^2)
+    # Dispersion: |kz_out| = sqrt(k_out^2 - |kt_out|^2)
     kt_out2 = (kt_out**2).sum(dim=-1)
     kz_out = torch.sqrt((k_out**2 - kt_out2).clamp_min(1e-12))
     s_in = torch.where(dir_in[:, 2] >= 0, 1.0, -1.0)
@@ -253,12 +253,12 @@ def compute_eta_prob_from_J(
     dir_out = kvec_out / k_out.unsqueeze(-1).clamp_min(eps)
     dir10 = dir_out.reshape(N, -1, 3)
 
-    # ratio = cos_out/cos_in * n_out/n_in
+    # Flux ratio per channel
     cos_out = kz_out / k_out.clamp_min(eps)
     ratio = (cos_out / cos_in[:, None, None]) * (n_out_ev[None, :, None] / n_in)
     ratio10 = ratio.reshape(N, -1)
 
-    # Final eta & probability
+    # Diffraction efficiency and per-channel probability
     # Ein2 = (E_in.abs()**2).sum(dim=-1).clamp_min(eps) 
     eta10 = ratio10 * E2 #/ Ein2[:, None]
     sum_eta = eta10.sum(dim=-1)
@@ -370,9 +370,7 @@ def collect_eyebox_rays2(
     device = rays_list[0].pos.device
     target_hits = int(target_hits)
 
-    # ------------------------------------------------------------
-    # Accumulated initial ray information for successful rays
-    # ------------------------------------------------------------
+    # Initial state of every ray that reached the eyebox
     pos_list = []
     dir_list = []
     E_list = []
@@ -381,11 +379,8 @@ def collect_eyebox_rays2(
     state_list = []
     eff_list = []
 
-    # Each element has shape:
-    #   (n_hit_this_loop, n_step_this_loop)
-    #
-    # Different loops can have different n_step_this_loop because
-    # forward_record trims to the last valid interaction step.
+    # Each entry: (n_hit, n_step); n_step varies per loop since
+    # forward_record trims to the last valid interaction.
     path_table_list = []
 
     total_hits = 0
@@ -395,18 +390,16 @@ def collect_eyebox_rays2(
     while total_hits < target_hits:
         loop_count += 1
 
-        # Keep your original one-batch-per-loop logic.
+        # One ray batch per loop
         rays_src = rays_list[loop_count - 1]
 
-        # forward_record changes rays internally, so use a copy.
+        # forward_record mutates rays, so pass a copy
         rays_copy = rays_src.clone()
 
-        # New forward_record output:
-        #
-        # eyebox_ray_idx : (n_hit,)
-        # hit_path_table : (n_hit, n_step), int8, GPU
-        # path_len       : (n_hit,), GPU
-        #
+        # Returns (on GPU):
+        #   eyebox_ray_idx: (n_hit,)
+        #   hit_path_table: (n_hit, n_step), int8
+        #   path_len:       (n_hit,)
         eyebox_ray_idx, hit_path_table, path_len = sim.forward_record(
             rays_copy,
             J_initial=J_initial,
@@ -416,7 +409,7 @@ def collect_eyebox_rays2(
 
         nhit = eyebox_ray_idx.numel()
 
-        # Keep your original scaling definition.
+        # Fraction of this batch that hit the eyebox
         out_ratio = nhit / Nrays_per_loop
 
         # Optional diagnostic:
@@ -427,24 +420,17 @@ def collect_eyebox_rays2(
         #     f"out_ratio={out_ratio:.6g}"
         # )
 
-        # forward_record guarantees hits in your case, but keeping this
-        # avoids a later indexing error if a random batch ever yields zero.
+        # Guard against an empty batch (avoids later indexing errors)
         if nhit == 0:
             continue
 
-        # --------------------------------------------------------
-        # eyebox_ray_idx is already on GPU and refers to the original
-        # ray index inside rays_src.
-        # --------------------------------------------------------
         hit_idx = eyebox_ray_idx.to(
             device=device,
             dtype=torch.long,
         )
 
-        # Collect the INITIAL state of each successful ray.
-        #
-        # This is important: later replay starts from this original
-        # source ray state and uses hit_path_table deterministically.
+        # Store the initial (source) state; replay starts here and
+        # follows hit_path_table deterministically.
         pos_list.append(rays_src.pos[hit_idx].detach().clone())
         dir_list.append(rays_src.dir[hit_idx].detach().clone())
         E_list.append(rays_src.E[hit_idx].detach().clone())
@@ -452,21 +438,18 @@ def collect_eyebox_rays2(
         lmd_id_list.append(rays_src.lmd_id[hit_idx].detach().clone())
         state_list.append(rays_src.state[hit_idx].detach().clone())
 
-        # Preserve your original efficiency scaling.
+        # Scale efficiency by the batch hit ratio
         eff_list.append(
             rays_src.eff[hit_idx].detach().clone() * out_ratio
         )
 
-        # Row i of this table corresponds exactly to row i of all
-        # tensors appended above.
+        # Rows align with the tensors appended above
         path_table_list.append(hit_path_table.detach().clone())
 
         total_hits += nhit
         torch.cuda.empty_cache()
 
-    # ============================================================
-    # Concatenate all successful source rays
-    # ============================================================
+    # Concatenate all hit rays
     pos = torch.cat(pos_list, dim=0)
     direction = torch.cat(dir_list, dim=0)
     E = torch.cat(E_list, dim=0)
@@ -475,9 +458,7 @@ def collect_eyebox_rays2(
     state = torch.cat(state_list, dim=0)
     eff = torch.cat(eff_list, dim=0)
 
-    # ============================================================
-    # Pad path tables to the same width, then concatenate
-    # ============================================================
+    # Pad path tables with -1 to a common width, then concatenate
     max_path_steps = max(
         path_table.shape[1]
         for path_table in path_table_list
@@ -505,19 +486,13 @@ def collect_eyebox_rays2(
 
         padded_path_table_list.append(path_table)
 
-    # Shape:
-    #   (n_all_hit, max_path_steps)
-    #
-    # Each row corresponds to the same row in pos, direction, E,
-    # ray_id, lmd_id, state, and eff.
+    # (n_all_hit, max_path_steps); rows align with pos, direction, E, etc.
     hit_path_table = torch.cat(
         padded_path_table_list,
         dim=0,
     )
 
-    # ============================================================
-    # Randomly retain target_hits rays if accumulated too many
-    # ============================================================
+    # Randomly keep target_hits rays if we collected more
     n_all = pos.shape[0]
 
     if n_all > target_hits:
@@ -534,12 +509,10 @@ def collect_eyebox_rays2(
         state = state[keep]
         eff = eff[keep]
 
-        # Crucial: apply the identical random selection to paths.
+        # Apply the same selection to paths
         hit_path_table = hit_path_table[keep]
 
-    # Number of actual grating interactions for each retained ray.
-    #
-    # This includes IC because column 0 is the IC selection.
+    # Grating interactions per ray (incl. IC, which is column 0)
     path_len = (hit_path_table >= 0).sum(dim=1)
 
     rays_hit = Rays_model(
@@ -610,18 +583,7 @@ def mesh_raw_from_coef_torch(
     B: torch.Tensor,
     raw_cap: float = 4.0,
 ):
-    """
-    Generate bounded raw values for all final meshes.
-
-    coef:
-        Coefficients corresponding to the columns of B.
-
-    raw_uncapped:
-        B @ coef
-
-    raw_mesh:
-        Smoothly limited to (-raw_cap, raw_cap).
-    """
+    """Return bounded raw mesh values: smooth_cap(B @ coef) in (-raw_cap, raw_cap)."""
     coef = torch.as_tensor(
         coef,
         device=B.device,
@@ -630,7 +592,7 @@ def mesh_raw_from_coef_torch(
 
     raw_uncapped = B @ coef
 
-    # Smoothly limit each mesh value to (-raw_cap, raw_cap)
+    # Smooth cap to (-raw_cap, raw_cap)
     raw_mesh = raw_cap * torch.tanh(raw_uncapped / raw_cap)
 
     return raw_mesh
@@ -640,10 +602,5 @@ def smooth_raw_cap_torch(
     raw_uncapped: torch.Tensor,
     raw_cap: float,
 ) -> torch.Tensor:
-    """
-    Smoothly limit raw values to (-raw_cap, raw_cap).
-
-    raw_uncapped = 0       -> raw = 0
-    raw_uncapped -> ±inf   -> raw -> ±raw_cap
-    """
+    """Smoothly cap to (-raw_cap, raw_cap): 0 -> 0, ±inf -> ±raw_cap."""
     return raw_cap * torch.tanh(raw_uncapped / raw_cap)
