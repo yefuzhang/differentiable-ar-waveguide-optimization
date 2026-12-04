@@ -4,7 +4,7 @@ End-to-end gradient-based optimization of a slanted-grating AR waveguide
 (in-coupler, folding couplers, out-couplers), using a differentiable RCWA 
 model coupled to a differentiable ray tracer.
 
-**Authors:** Yefu Zhang, Yuqiang Ding
+**Authors:** Yefu Zhang, Yuqiang Ding 
 **Supervisor:** Prof. Shin-Tson Wu
 
 ## Files
